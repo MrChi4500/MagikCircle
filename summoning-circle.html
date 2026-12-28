@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Summoning circle</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;--ink:#eafff6;--dim:#a9cfc4;--teal:#3df0b8;--fire:#ff7a2e;--deep:#04110f}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--deep);color:var(--ink);font:17px/1.5 "Avenir Next","Segoe UI",Roboto,system-ui,sans-serif}
+body{background:radial-gradient(ellipse 90% 55% at 50% 72%,#0d3a35 0,#07211f 45%,#04110f 100%)}
+canvas{position:fixed;inset:0;display:block;touch-action:none}
+main{position:fixed;inset:auto 0 0 0;padding:28px clamp(18px,4vw,56px) 30px;display:flex;flex-wrap:wrap;gap:18px 40px;align-items:end;justify-content:space-between;pointer-events:none;background:linear-gradient(transparent,#04110fd9 55%)}
+main>*{pointer-events:auto}
+h1{margin:0 0 6px;font-size:clamp(30px,5vw,46px);line-height:1.05;font-weight:600;letter-spacing:-.01em}
+p{margin:0;max-width:52ch;color:var(--dim)}
+.act{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+button{font:inherit;min-height:48px;border-radius:999px;border:1px solid #3df0b866;background:#07211fcc;color:var(--ink);padding:0 20px;cursor:pointer}
+button:focus-visible{outline:3px solid var(--fire);outline-offset:3px}
+#go{background:var(--teal);color:#032019;border:0;font-weight:650;padding:0 28px}
+#go:disabled{background:#1b3a35;color:var(--dim);cursor:default}
+#size{display:flex;border:1px solid #3df0b866;border-radius:999px;overflow:hidden}
+#size button{border:0;border-radius:0}
+#size button[aria-pressed=true]{background:#3df0b833}
+</style>
+</head>
+<body>
+<main>
+  <div><h1>Summoning circle</h1>
+  <p id="msg">Loading…</p></div>
+  <div class="act">
+    <div id="size" role="group" aria-label="Circle size">
+      <button data-r="1.4" aria-pressed="true">Indoors, 1.4 m</button><button data-r="2.4" aria-pressed="false">Outdoors, 2.4 m</button>
+    </div>
+    <button id="again">Replay</button>
+    <button id="go" disabled>Enter passthrough</button>
+  </div>
+</main>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+/* ───────── Things to tweak ───────── */
+const CFG = {
+  drawSeconds: 7,          // how long you hold your palm down
+  particles: 7000,         // lower this if the headset stutters
+  glow: [0.24, 0.94, 0.72],   // kea-green line colour
+  second: [0.45, 0.42, 1.0],  // violet accents
+  fire: [1.0, 0.42, 0.12],    // underwing orange, the drawing tip
+};
+
+const $ = id => document.getElementById(id), msg = $('msg');
+const TAU = Math.PI * 2;
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const span = (t, a, b) => clamp((t - a) / (b - a));
+const ease = x => x * x * (3 - 2 * x);
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0, 0);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+renderer.xr.setFoveation(0.6);
+document.body.prepend(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, 1, 0.05, 100);
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.enableDamping = true; orbit.maxPolarAngle = 1.5; orbit.minDistance = 1; orbit.maxDistance = 9;
+
+/* Everything the shaders share */
+const U = {
+  uTime: { value: 0 }, uDraw: { value: 0 }, uFade: { value: 1 }, uFlare: { value: 0 },
+  uLift: { value: 0 }, uGather: { value: 0 }, uOpen: { value: 0 }, uGone: { value: 0 },
+  uR: { value: 1.4 }, uD: { value: 1.9 }, uPx: { value: 400 },
+  cA: { value: new THREE.Vector3(...CFG.glow) }, cB: { value: new THREE.Vector3(...CFG.second) }, cF: { value: new THREE.Vector3(...CFG.fire) },
+};
+/* Light that also slightly darkens what is behind it, so it still reads in daylight */
+const glowMat = (o) => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, ...o,
+  uniforms: { ...U, ...(o.uniforms || {}) },
+});
+
+/* ───────── The circle, drawn as ribbons of light ───────── */
+class Ribbons {
+  constructor() { this.p = []; this.d = []; this.i = []; this.homes = []; }
+  // pts: [x,y] in unit-circle space. t0..t1: when it is drawn. c: 0 green, 1 violet, 2 orange
+  line(pts, t0, t1, w = .004, c = 0) {
+    const n = pts.length, base = this.p.length / 3, hw = w * 3.5;
+    for (let k = 0; k < n; k++) {
+      const a = pts[Math.max(0, k - 1)], b = pts[k], e = pts[Math.min(n - 1, k + 1)];
+      let ux = b[0] - a[0], uy = b[1] - a[1], vx = e[0] - b[0], vy = e[1] - b[1];
+      const closed = n > 3 && Math.hypot(pts[0][0] - pts[n - 1][0], pts[0][1] - pts[n - 1][1]) < 1e-5;
+      if (k === 0) { ux = closed ? b[0] - pts[n - 2][0] : vx; uy = closed ? b[1] - pts[n - 2][1] : vy; }
+      if (k === n - 1) { vx = closed ? pts[1][0] - b[0] : ux; vy = closed ? pts[1][1] - b[1] : uy; }
+      const lu = Math.hypot(ux, uy) || 1, lv = Math.hypot(vx, vy) || 1;
+      let nx = -(uy / lu + vy / lv), ny = ux / lu + vx / lv; const ln = Math.hypot(nx, ny) || 1; nx /= ln; ny /= ln;
+      const m = 1 / Math.max(.5, nx * (-uy / lu) + ny * (ux / lu)), t = t0 + (t1 - t0) * k / (n - 1);
+      for (const s of [-1, 1]) {
+        this.p.push(b[0] + nx * hw * m * s, 0, -(b[1] + ny * hw * m * s));
+        this.d.push(t, s, c);
+      }
+      if (k < n - 1) { const q = base + k * 2; this.i.push(q, q + 1, q + 2, q + 1, q + 3, q + 2); }
+      this.homes.push([b[0], b[1], t, c]);
+    }
+  }
+  arc(cx, cy, r, a0, a1, t0, t1, w, c, wob) {
+    const n = Math.max(8, Math.ceil(Math.abs(a1 - a0) * Math.max(r, .08) * 46)), pts = [];
+    for (let k = 0; k <= n; k++) { const a = a0 + (a1 - a0) * k / n, q = r + (wob ? wob(a) : 0); pts.push([cx + Math.sin(a) * q, cy + Math.cos(a) * q]); }
+    this.line(pts, t0, t1, w, c);
+  }
+  mesh(y) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3));
+    g.setAttribute('d', new THREE.Float32BufferAttribute(this.d, 3));
+    g.setIndex(this.i);
+    const m = new THREE.Mesh(g, lineMat); m.position.y = y; m.frustumCulled = false; m.renderOrder = 2; return m;
+  }
+}
+const lineMat = glowMat({
+  vertexShader: `attribute vec3 d; varying vec3 vD; varying vec2 vP;
+    void main(){ vD=d; vP=position.xz; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }`,
+  fragmentShader: `varying vec3 vD; varying vec2 vP; uniform float uTime,uDraw,uFade,uFlare; uniform vec3 cA,cB,cF;
+    void main(){
+      float behind=uDraw-vD.x; if(behind<0.||uFade<=0.) discard;
+      float x=abs(vD.y), core=smoothstep(.36,.2,x), halo=pow(1.-x,2.2)*.42;
+      vec3 c=vD.z<.5?cA:(vD.z<1.5?cB:cF);
+      float tip=exp(-behind*70.);                         // white-hot end of the line
+      float r=length(vP), pulse=.82+.18*sin(uTime*2.2-r*9.);
+      float wave=exp(-pow((r-uFlare*1.4)*7.,2.))*step(.001,uFlare);
+      vec3 col=c*(halo+core)*pulse+vec3(1.)*core*.28+mix(cF,vec3(1.,.9,.75),core)*(halo+core)*tip*1.6+c*(halo+core)*wave*1.6;
+      float n=fract(sin(dot(floor(vP*90.),vec2(12.99,78.23)))*43758.5);
+      float a=smoothstep(n-.15,n+.15,uFade*1.3-.15);       // breaks apart instead of just dimming
+      gl_FragColor=vec4(col*a,(core*.75+halo*.3)*a);
+    }` });
+
+function glyph(rb, cx, cy, ang, s, t0, t1, c, w = .003) {     // an invented alphabet: a stem plus random limbs
+  const at = (x, y) => { const X = x * s, Y = y * s; return [cx + X * Math.cos(ang) + Y * Math.sin(ang), cy - X * Math.sin(ang) + Y * Math.cos(ang)]; };
+  const G = (i, j) => at((i - 1) * .55, (j - 1.5) * .66);
+  const stem = (rnd() * 3) | 0, n = 2 + ((rnd() * 2) | 0);
+  rb.line([G(stem, 0), G(stem, 3)], t0, t1, w, c);
+  for (let k = 0; k < n; k++) {
+    const a = [stem, (rnd() * 4) | 0], b = [(stem + 1 + ((rnd() * 2) | 0)) % 3, (rnd() * 4) | 0];
+    if (rnd() < .4) { const A = G(...a), B = G(...b), mx = (A[0] + B[0]) / 2 + (B[1] - A[1]) * .45, my = (A[1] + B[1]) / 2 - (B[0] - A[0]) * .45, p = [];
+      for (let q = 0; q <= 7; q++) { const u = q / 7, v = 1 - u; p.push([A[0] * v * v + 2 * mx * u * v + B[0] * u * u, A[1] * v * v + 2 * my * u * v + B[1] * u * u]); } rb.line(p, t0, t1, w, c); }
+    else rb.line([G(...a), G(...b)], t0, t1, w, c);
+  }
+}
+const circle = new THREE.Group(), layers = [];
+const homes = [];
+function layer(y, spin, fn) { const rb = new Ribbons(); fn(rb); const m = rb.mesh(y); m.userData.spin = spin; circle.add(m); layers.push(m); homes.push(...rb.homes); }
+const pol = (r, a) => [Math.sin(a) * r, Math.cos(a) * r];
+
+// 1. Quiet centre, left open for you to stand in, and ten kea feathers opening from it
+layer(.012, .035, rb => {
+  rb.arc(0, 0, .17, 0, TAU, 0, .10, .004, 0); rb.arc(0, 0, .185, TAU, 0, 0, .10, .002, 1);
+  for (let i = 0; i < 10; i++) {
+    const a = i * TAU / 10, big = i % 2 === 0, r0 = .2, r1 = big ? .47 : .37, w = big ? .062 : .036, t0 = .08 + i * .004, t1 = t0 + .17, c = big ? 0 : 1;
+    const pt = (s, side) => { const r = r0 + (r1 - r0) * s, h = side * w * Math.pow(Math.sin(Math.PI * Math.pow(s, .75)), .8), p = pol(r, a); return [p[0] + Math.cos(a) * h, p[1] - Math.sin(a) * h]; };
+    for (const side of [-1, 1]) {
+      rb.line(Array.from({ length: 22 }, (_, k) => pt(k / 21, side)), t0, t1, .003, c);
+      for (let k = 1; k < (big ? 9 : 6); k++) { const s = k / (big ? 10 : 7), A = pt(s, 0), B = pt(Math.min(.97, s + .12), side * .86); rb.line([A, B], t0 + .17 * s, t0 + .17 * s + .04, .0018, big && k > 5 ? 2 : c); }
+    }
+    rb.line([pol(r0, a), pol(r1 + .02, a)], t0, t1, .003, c);
+  }
+});
+// 2. Two braided currents and a ten-point star
+layer(.03, -.05, rb => {
+  const w = s => a => s * .016 * Math.cos(a * 15);
+  rb.arc(0, 0, .505, 0, TAU, .25, .42, .003, 0, w(1)); rb.arc(0, 0, .505, 0, TAU, .25, .42, .003, 1, w(-1));
+  for (let i = 0; i < 10; i++) rb.line([pol(.79, i * TAU / 10), pol(.79, (i + 3) * TAU / 10)], .34 + i * .012, .46 + i * .012, .0032, i % 2 ? 1 : 0);
+  rb.arc(0, 0, .8, TAU, 0, .42, .6, .004, 0);
+});
+// 3. Five gates, one for each spot around the lake
+layer(.05, .02, rb => {
+  for (let i = 0; i < 5; i++) {
+    const a = i * TAU / 5, [x, y] = pol(.655, a), t = .5 + i * .035;
+    rb.arc(x, y, .083, a, a + TAU, t, t + .07, .0045, 2); rb.arc(x, y, .068, a, a - TAU, t, t + .07, .002, 0);
+    for (let k = 0; k < 12; k++) { const b = k * TAU / 12; rb.line([[x + Math.sin(b) * .09, y + Math.cos(b) * .09], [x + Math.sin(b) * .1, y + Math.cos(b) * .1]], t + .05, t + .07, .002, 2); }
+    glyph(rb, x, y, a, .042, t + .03, t + .09, 0, .0042);
+    rb.arc(0, 0, .655, a + .165, a + TAU / 5 - .165, t + .04, t + .1, .0022, 0);
+  }
+});
+// 4. The written band
+layer(.035, -.028, rb => {
+  rb.arc(0, 0, .845, 0, TAU, .62, .78, .003, 0); rb.arc(0, 0, .925, 0, TAU, .66, .82, .003, 0);
+  for (let i = 0; i < 50; i++) glyph(rb, ...pol(.885, i * TAU / 50), i * TAU / 50, .024, .66 + i * .0036, .69 + i * .0036, i % 10 ? 0 : 2, .0024);
+});
+// 5. Ripples at the edge
+layer(.016, .022, rb => {
+  rb.arc(0, 0, .985, 0, TAU, .8, .96, .0055, 0);
+  rb.arc(0, 0, .955, 0, TAU, .78, .94, .0022, 1, a => .012 * Math.sin(a * 40));
+  for (let i = 0; i < 120; i++) { const a = i * TAU / 120, t = .82 + i * .0013; rb.line([pol(.985, a), pol(i % 5 ? 1.0 : 1.025, a)], t, t + .02, .0018, i % 5 ? 0 : 2); }
+});
+
+/* A soft shade under the lines: keeps them visible on bright ground */
+const shade = new THREE.Mesh(new THREE.CircleGeometry(1.12, 48).rotateX(-Math.PI / 2), glowMat({
+  vertexShader: `varying vec2 p; void main(){p=position.xz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+  fragmentShader: `varying vec2 p; uniform float uDraw,uFade,uFlare; uniform vec3 cA;
+    void main(){float r=length(p),e=smoothstep(1.12,.75,r)*smoothstep(uDraw*1.25+.02,uDraw*1.25-.2,r)*uFade; gl_FragColor=vec4(cA*e*(.05+uFlare*.25*exp(-pow((r-uFlare*1.2)*4.,2.))),e*.42);}` }));
+shade.position.y = .004; shade.renderOrder = 1; shade.frustumCulled = false; circle.add(shade);
+
+/* ───────── Particles: sparks → suspended cloud → portal ───────── */
+const pts = (() => {
+  const N = CFG.particles, h = new Float32Array(N * 4), s = new Float32Array(N * 4), pos = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) { h.set(homes[(rnd() * homes.length) | 0], i * 4); s.set([rnd(), rnd(), rnd(), rnd()], i * 4); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('h', new THREE.BufferAttribute(h, 4)); g.setAttribute('s', new THREE.BufferAttribute(s, 4));
+  const m = new THREE.Points(g, glowMat({
+    vertexShader: `attribute vec4 h,s; uniform float uTime,uDraw,uLift,uGather,uOpen,uGone,uR,uD,uPx; uniform vec3 cA,cB,cF; varying vec4 vC;
+      mat2 rot(float a){float c=cos(a),q=sin(a);return mat2(c,-q,q,c);}
+      void main(){
+        float t=uTime;
+        // sparks that leap from freshly drawn lines
+        float life=fract(t*(.35+s.x*.5)+s.y), fresh=uDraw-h.z;
+        vec3 A=vec3(h.x*uR,.02+life*(.08+.4*s.z),-h.y*uR); A.xz+=.03*vec2(sin(t*2.+s.w*40.),cos(t*1.7+s.x*40.))*life;
+        float aA=step(0.,fresh)*(1.-life)*(.12+.9*exp(-fresh*9.));
+        // the cloud that hangs around you
+        float ang=atan(h.x,-h.y)+(.07+.05*s.w)*t*sign(s.x-.35), rad=(.5+.42*sqrt(s.y)+.42*fract(s.y*19.)*s.x)*uR;
+        vec3 B=vec3(sin(ang)*rad,1.15+1.25*(s.z+fract(s.z*23.)+fract(s.z*71.)-1.5)*(1.-.35*fract(s.y*19.)*s.x)+.06*sin(t*.9+s.w*30.),cos(ang)*rad); 
+        float l=smoothstep(0.,1.,clamp(uLift*1.5-s.w*.5,0.,1.));
+        vec3 P=mix(A,B,l);
+        // spiralling into the rim of the portal
+        vec3 O=vec3(0.,1.18,-uD); float g=smoothstep(0.,1.,clamp(uGather*1.7-s.y*.7,0.,1.));
+        float f=s.z*6.2832+t*(.35+.5*s.x), drift=fract(t*.12+s.w)*uOpen;
+        vec3 E=O+vec3(sin(f)*.74,cos(f)*1.1,0.)*(1.+(s.x-.5)*.14+drift*.35*s.y)+vec3(0.,0.,(s.w-.4)*.3+drift*.7*s.y);
+        vec3 q=P-O; q.xy=rot(g*4.5)*q.xy; P=O+q*(1.-g)+(E-O)*g;
+        P+=(P-O)*uGone*(.4+1.6*s.x); P.y-=uGone*uGone*.5*s.y;
+        vec4 mv=modelViewMatrix*vec4(P,1.); gl_Position=projectionMatrix*mv;
+        float near=smoothstep(.25,.7,-mv.z), tw=.6+.4*sin(t*(2.+4.*s.x)+s.y*50.);
+        float a=mix(aA,tw*.85,l)*(1.-drift*.8*g)*near*(1.-uGone);
+        float size=(.007+.013*s.x*s.x)*(1.+.5*l);
+        gl_PointSize=a<.01?0.:clamp(size*uPx*projectionMatrix[1][1]/max(.1,-mv.z)*2.,1.5,64.);
+        vec3 c=s.w<.6?cA:(s.w<.82?cB:cF); vC=vec4(mix(c,cF,exp(-max(fresh,0.)*14.)*(1.-l)),a);
+      }`,
+    fragmentShader: `varying vec4 vC; void main(){float r=length(gl_PointCoord-.5)*2.,k=pow(max(0.,1.-r),1.8); if(k*vC.a<.004)discard; gl_FragColor=vec4((vC.rgb*k+vec3(1.)*pow(k,5.)*.6)*vC.a,k*.45*vC.a);}` }));
+  m.frustumCulled = false; m.renderOrder = 5; return m;
+})();
+
+/* ───────── The portal: a window on an alpine lake at night ───────── */
+const portal = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 3.2), glowMat({
+  vertexShader: `varying vec3 vL,vE; void main(){vL=position; vE=(inverse(modelMatrix)*vec4(cameraPosition,1.)).xyz; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+  fragmentShader: `varying vec3 vL,vE; uniform float uTime,uOpen,uGone; uniform vec3 cA,cB,cF;
+    float h1(float n){return fract(sin(n*127.1)*43758.5453);} float h2(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+    float n1(float x){float i=floor(x),f=fract(x);f=f*f*(3.-2.*f);return mix(h1(i),h1(i+1.),f);}
+    float n2(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(h2(i),h2(i+vec2(1,0)),f.x),mix(h2(i+vec2(0,1)),h2(i+1.),f.x),f.y);}
+    float ridge(float x){return .5*n1(x)+.3*abs(n1(x*2.3+7.)*2.-1.)+.13*n1(x*6.1)+.06*n1(x*15.);}
+    vec3 sky(vec3 d){
+      float e=max(d.y,0.); vec3 c=mix(vec3(.95,.46,.24),vec3(.20,.40,.52),smoothstep(0.03,.2,e)); c=mix(c,vec3(.03,.07,.19),smoothstep(.14,.7,e));
+      vec2 g=vec2(atan(d.x,-d.z),d.y)*34.,i=floor(g); float s=h2(i); vec2 o=fract(g)-.5-.35*(vec2(h1(s*91.),h1(s*37.))-.5);
+      c+=vec3(.9,.95,1.)*step(.8,s)*smoothstep(.11,.0,length(o))*(.5+.5*sin(uTime*(1.+3.*s)+s*90.))*smoothstep(.08,.3,e);
+      float a=atan(d.x,-d.z), w=n2(vec2(a*3.+uTime*.05,uTime*.07)), b=e-.2-.16*w;          // aurora
+      c+=mix(cA,cB,smoothstep(0.,.3,b))*smoothstep(-.03,.03,b)*exp(-max(b,0.)*6.)*(.35+.65*n2(vec2(a*22.+w*6.,uTime*.25)))*1.15;
+      return c; }
+    void main(){
+      vec2 p=vL.xy; float th=atan(p.x,p.y), o=uOpen*(1.-uGone);
+      if(o<.003) discard;
+      vec2 ab=vec2(.72,1.08)*vec2(o,mix(.25,1.,o)*min(1.,o*3.));
+      float wob=.05*(n2(vec2(cos(th),sin(th))*2.6+uTime*.5)-.5)+.03*(n2(vec2(cos(th),sin(th))*7.-uTime*.9)-.5);
+      float d=(length(p/ab)-1.)*min(ab.x,ab.y)+wob;
+      float inside=smoothstep(.006,-.006,d); vec3 col=vec3(0.);
+      if(inside>0.){
+        vec3 ro=vE, l=vL; if(ro.z<0.){ro.z=-ro.z;ro.x=-ro.x;l.x=-l.x;}
+        l.xy+=.02*exp(d*14.)*vec2(sin(uTime*3.+p.y*20.),cos(uTime*2.+p.x*20.)); // heat shimmer by the rim
+        vec3 rd=normalize(l-ro), o3=l; float lake=0.;
+        if(rd.y<-.001){ float t=(-1.32-o3.y)/rd.y; vec3 w=o3+rd*t; if(w.z>-26.){ lake=1.; float k=1./(1.+t*.25);
+          rd.x+=(n2(w.xz*vec2(3.,7.)+uTime*.6)-.5)*.09*k; rd.y=-rd.y+(n2(w.xz*vec2(2.,9.)-uTime*.5)-.5)*.07*k; rd.y=abs(rd.y)+.002; rd=normalize(rd); o3=w; } }
+        col=sky(rd);
+        for(int i=0;i<3;i++){ float z=i==0?-90.:(i==1?-52.:-26.), fi=float(i), t=(z-o3.z)/min(rd.z,-.05); vec3 w=o3+rd*t;
+          float H=(i==0?19.:(i==1?6.5:2.4))*ridge(w.x*(i==0?.045:(i==1?.075:.2))+fi*31.+4.)-1.0, y=w.y;
+          float m=smoothstep(0.,.12+t*.004,H-y);
+          vec3 r=i==0?vec3(.30,.36,.52):(i==1?vec3(.10,.23,.31):vec3(.02,.09,.10));
+          if(i==0) r=mix(r,vec3(.86,.72,.74),smoothstep(3.5,9.,y+3.*n1(w.x*.7))*(.55+.45*n1(w.x*.9)));   // evening light on snow
+          r=mix(r,vec3(.75,.42,.3),(i==2?.05:.24)*exp(-max(y,0.)*.35)); col=mix(col,r,m); }
+        if(lake>0.) col=col*vec3(.62,.78,.82)+cA*.012;
+        col*=.75+.25*smoothstep(0.,-.25,d);
+      }
+      float fl=n2(vec2(th*5.,uTime*1.4))*.6+.4, ad=abs(d);
+      float edge=exp(-ad*70.), halo=exp(-max(d,0.)*13.)*step(0.,d)*fl;
+      vec3 rim=mix(cF,vec3(1.,.95,.85),edge)*edge*1.3+mix(cA,cB,.5+.5*sin(th*5.+uTime))*halo*.65;
+      vec2 q=abs(p)/vec2(1.3,1.6); rim*=smoothstep(1.,.8,max(q.x,q.y));
+      float a=max(inside,clamp(edge*.7+halo*.3,0.,1.)*smoothstep(1.,.8,max(q.x,q.y)));
+      gl_FragColor=vec4(col*inside+rim,a);
+    }` }));
+portal.position.y = 1.18; portal.renderOrder = 4; portal.frustumCulled = false;
+const pool = new THREE.Mesh(new THREE.PlaneGeometry(3, 2.2).rotateX(-Math.PI / 2), glowMat({       // its light on the ground
+  vertexShader: `varying vec2 p; void main(){p=position.xz;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+  fragmentShader: `varying vec2 p; uniform float uOpen,uGone,uTime; uniform vec3 cA,cF; void main(){float r=length(p/vec2(1.5,1.1)),k=pow(max(0.,1.-r),2.)*uOpen*(1.-uGone)*(.9+.1*sin(uTime*5.)); gl_FragColor=vec4(mix(cA,cF,k)*k*.55,k*.15);}` }));
+pool.position.y = .006; pool.frustumCulled = false;
+
+const gate = new THREE.Group(); gate.add(circle, pts, portal, pool); scene.add(gate);
+
+/* ───────── Hands ───────── */
+const CHAINS = ['thumb', 'index-finger', 'middle-finger', 'ring-finger', 'pinky-finger'].map(f => ['wrist', ...(f === 'thumb' ? ['metacarpal', 'phalanx-proximal', 'phalanx-distal', 'tip'] : ['metacarpal', 'phalanx-proximal', 'phalanx-intermediate', 'phalanx-distal', 'tip']).map(j => f + '-' + j)]);
+const hands = [0, 1].map(i => {
+  const space = renderer.xr.getHand(i); scene.add(space);
+  // invisible copy of your hand, so the magic passes behind your real one
+  const mask = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 10, 8), new THREE.MeshBasicMaterial({ colorWrite: false }), 100);
+  mask.renderOrder = -10; mask.frustumCulled = false; mask.count = 0; scene.add(mask);
+  const prog = { value: 0 }, close = { value: 0 };
+  const ring = new THREE.Mesh(new THREE.PlaneGeometry(.27, .27), glowMat({ uniforms: { uP: prog, uC: close },
+    vertexShader: `varying vec2 p; void main(){p=uv*2.-1.;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
+    fragmentShader: `varying vec2 p; uniform float uP,uC,uTime; uniform vec3 cA,cF; void main(){float r=length(p),a=atan(p.x,p.y)/6.2832+.5; float on=step(a,uP);
+      float k=smoothstep(.035,.0,abs(r-.82))*(on+.18)+smoothstep(.02,.0,abs(r-.7))*.5*step(.5,fract(a*20.+uTime*.3))+exp(-abs(r-.82)*22.)*.35*on; vec3 c=mix(cA,cF,uC); gl_FragColor=vec4(c*k,k*.6);}` }));
+  ring.visible = false; ring.renderOrder = 6; scene.add(ring);
+  return { space, mask, ring, prog, close, palm: 0, fist: 0, tracked: false };
+});
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), q1 = new THREE.Quaternion(), m1 = new THREE.Matrix4();
+const headP = new THREE.Vector3(), headF = new THREE.Vector3(0, 0, -1);
+function readHand(h, dt) {
+  const J = h.space.joints || {}, W = J['wrist']; let palm = false, fist = false;
+  h.tracked = !!(W && W.visible && J['middle-finger-tip']?.visible && h.space.visible);
+  if (h.tracked) {
+    let n = 0; const put = (p, r) => { if (n < 100) h.mask.setMatrixAt(n++, m1.makeScale(r, r, r).setPosition(p)); };
+    for (const c of CHAINS) for (let k = 0; k < c.length; k++) {
+      const a = J[c[k]]; if (!a) continue; a.getWorldPosition(v1); const r = a.jointRadius || .01; put(v1, r * 1.05);
+      const b = J[c[k + 1]]; if (b) { b.getWorldPosition(v2); for (const u of [.35, .68]) put(v3.lerpVectors(v1, v2, u), (r + ((b.jointRadius || .01) - r) * u) * 1.05); }
+    }
+    h.mask.count = n; h.mask.instanceMatrix.needsUpdate = true;
+    // open or closed: how far the fingertips are from the wrist, compared with the knuckles
+    W.getWorldPosition(v1); let ratio = 0;
+    for (const f of ['index-finger', 'middle-finger', 'ring-finger', 'pinky-finger']) ratio += J[f + '-tip'].getWorldPosition(v2).distanceTo(v1) / Math.max(.01, J[f + '-phalanx-proximal'].getWorldPosition(v3).distanceTo(v1)) / 4;
+    const M = J['middle-finger-metacarpal'], up = v2.set(0, 1, 0).applyQuaternion(M.getWorldQuaternion(q1));   // +Y leaves the back of the hand
+    J['middle-finger-phalanx-proximal'].getWorldPosition(v3);
+    const front = (v3.x - headP.x) * headF.x + (v3.z - headP.z) * headF.z, raised = v3.y > headP.y - .75 && front > .15;
+    palm = raised && ratio > (h.palm > .3 ? 1.4 : 1.55) && up.y > (h.palm > .3 ? .6 : .75);
+    fist = raised && ratio < 1.3;
+    h.ring.position.copy(v3).addScaledVector(up, -.045); h.ring.quaternion.copy(q1).multiply(q1.set(-Math.SQRT1_2, 0, 0, Math.SQRT1_2));
+  } else h.mask.count = 0;
+  h.palm = palm ? h.palm + dt : Math.max(0, Math.min(h.palm, .5) - dt * 2);     // a short grace, so a tracking blink does not break the spell
+  h.fist = fist ? h.fist + dt : 0;
+}
+
+/* Controllers, or a finger on a phone screen: hold the trigger */
+const grips = [0, 1].map(i => { const c = renderer.xr.getController(i); c.userData = { held: 0, down: false };
+  c.addEventListener('selectstart', e => { if (!e.data?.hand) c.userData.down = true; }); c.addEventListener('selectend', () => c.userData.down = false); scene.add(c); return c; });
+const buzz = (k, ms) => { for (const s of renderer.xr.getSession()?.inputSources || []) s.gamepad?.hapticActuators?.[0]?.pulse?.(k, ms); };
+
+/* ───────── Words in the air ───────── */
+const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 200; const cx = cv.getContext('2d'), signTex = new THREE.CanvasTexture(cv);
+signTex.colorSpace = THREE.NoColorSpace;
+const sign = new THREE.Mesh(new THREE.PlaneGeometry(.92, .18), new THREE.MeshBasicMaterial({ map: signTex, transparent: true, depthWrite: false, opacity: 0 })); sign.renderOrder = 9; sign.visible = false; scene.add(sign);
+let signOn = 0, signUntil = 0;
+function say(a, b, secs = 1e9) {
+  cx.clearRect(0, 0, 1024, 200); cx.fillStyle = 'rgba(4,17,15,.82)'; cx.beginPath(); cx.roundRect(4, 4, 1016, 192, 60); cx.fill();
+  cx.textAlign = 'center'; cx.fillStyle = '#eafff6'; cx.font = '600 54px system-ui,sans-serif'; cx.fillText(a, 512, 88); cx.fillStyle = '#a9cfc4'; cx.font = '38px system-ui,sans-serif'; cx.fillText(b, 512, 148);
+  signTex.needsUpdate = true; signOn = 1; signUntil = now + secs;
+  sign.position.set(headP.x + headF.x * 1.3, headP.y - .22, headP.z + headF.z * 1.3); sign.rotation.set(0, Math.atan2(-headF.x, -headF.z), 0);
+}
+
+/* ───────── Sound, made on the spot ───────── */
+let ac, bus, drone, droneG, filt, noise;
+function soundOn() {
+  if (ac) { ac.resume(); return; }
+  try {
+    ac = new AudioContext(); bus = ac.createGain(); bus.gain.value = .5; bus.connect(ac.destination);
+    filt = ac.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 200; droneG = ac.createGain(); droneG.gain.value = 0; filt.connect(droneG).connect(bus);
+    drone = [55, 82.4, 110.4, 164.8].map((f, i) => { const o = ac.createOscillator(), g = ac.createGain(); o.type = i % 2 ? 'triangle' : 'sawtooth'; o.frequency.value = f; g.gain.value = .22; o.connect(g).connect(filt); o.start(); return o; });
+    noise = ac.createBuffer(1, ac.sampleRate * 3, ac.sampleRate); const d = noise.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  } catch { ac = null; }
+}
+function chime(f, g = .18, len = 2.4) { if (!ac) return; const t = ac.currentTime; for (const [k, a] of [[1, 1], [2.76, .35], [5.4, .12]]) { const o = ac.createOscillator(), v = ac.createGain(); o.frequency.value = f * k; v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(g * a, t + .008); v.gain.exponentialRampToValueAtTime(.0001, t + len / k ** .5); o.connect(v).connect(bus); o.start(); o.stop(t + len); } }
+function whoosh(f0, f1, len, g) { if (!ac) return; const t = ac.currentTime, s = ac.createBufferSource(), b = ac.createBiquadFilter(), v = ac.createGain(); s.buffer = noise; b.type = 'bandpass'; b.Q.value = 1.2; b.frequency.setValueAtTime(f0, t); b.frequency.exponentialRampToValueAtTime(f1, t + len); v.gain.setValueAtTime(.0001, t); v.gain.linearRampToValueAtTime(g, t + len * .35); v.gain.linearRampToValueAtTime(0, t + len); s.connect(b).connect(v).connect(bus); s.start(); s.stop(t + len); }
+
+/* ───────── The spell itself: idle → drawing → bloom → open → closing ───────── */
+let state = 'idle', T = 0, now = 0, inXR = false, floorNudge = 0, lastNote = 0, said = 0;
+const setR = r => { U.uR.value = r; U.uD.value = r * .95 + .55; circle.scale.set(r, 1, r); portal.position.z = pool.position.z = -U.uD.value; };
+const go = s => { state = s; T = 0; };
+function reset() { go('idle'); U.uDraw.value = U.uLift.value = U.uGather.value = U.uOpen.value = U.uGone.value = U.uFlare.value = 0; U.uFade.value = 1; lastNote = 0; }
+function place() { gate.position.set(headP.x, floorNudge, headP.z); gate.rotation.y = Math.atan2(-headF.x, -headF.z); }
+const NOTES = [220, 261.6, 329.6, 392, 493.9];
+function step(dt) {
+  T += dt; let cast = false, shut = 0;
+  if (inXR) {
+    for (const h of hands) { cast ||= h.palm > .3; shut = Math.max(shut, h.fist / .8); }
+    for (const c of grips) { c.userData.held = c.userData.down ? c.userData.held + dt : 0; if (state !== 'open') cast ||= c.userData.held > .15; else shut = Math.max(shut, c.userData.held / .8); }
+  } else { cast = state === 'idle' ? T > .6 : true; shut = state === 'open' && T > 9 ? 1 : 0; }
+  const D = U.uDraw;
+  if (state === 'idle' && cast) { if (inXR) place(); go('drawing'); signOn = 0; whoosh(200, 900, 1.4, .25); }
+  if (state === 'drawing') {
+    D.value = clamp(D.value + (cast ? dt / CFG.drawSeconds : -dt / 2.2));
+    const k = Math.floor(clamp((D.value - .5) / .175) * 5); if (k > lastNote) { chime(NOTES[k - 1]); buzz(.5, 60); } lastNote = k;
+    if (D.value >= 1) { go('bloom'); NOTES.forEach((f, i) => setTimeout(() => chime(f * 2, .1, 4), i * 70)); whoosh(90, 2400, 2.6, .5); buzz(1, 300); }
+    else if (D.value <= 0 && !cast) { go('idle'); signOn = 1; }
+  }
+  if (state === 'bloom') {
+    U.uFlare.value = T < 1.5 ? T / 1.5 : 0; U.uFade.value = 1 - ease(span(T, 1.3, 3.6)); U.uLift.value = span(T, .8, 3.8); U.uGather.value = span(T, 5, 9); U.uOpen.value = 1 - Math.pow(1 - span(T, 7.2, 10), 3);
+    if (T - dt < 5 && T >= 5) whoosh(300, 1800, 4, .35); if (T - dt < 7.2 && T >= 7.2) { chime(110, .3, 5); chime(164.8, .2, 5); buzz(.8, 400); }
+    if (T >= 10) { go('open'); if (inXR) say('The way is open', 'Hold a raised fist to seal it', 6); }
+  }
+  if (state === 'open' && shut >= 1) { go('closing'); signOn = 0; whoosh(1600, 80, 2, .5); chime(82.4, .3, 4); buzz(1, 200); }
+  if (state === 'closing') { U.uGone.value = ease(span(T, 0, 2.2)); if (T > 2.6) { reset(); if (inXR) say(...ASK); } }
+  for (const h of hands) {
+    const casting = state === 'idle' || state === 'drawing', closing = state === 'open' && h.fist > .1;
+    h.ring.visible = inXR && h.tracked && ((casting && h.palm > .05) || closing); h.close.value = closing ? 1 : 0; h.prog.value = closing ? clamp(h.fist / .8) : D.value;
+  }
+  if (ac) { const lvl = state === 'drawing' ? .1 + .3 * D.value : state === 'bloom' ? .35 : state === 'open' ? .2 : 0, t = ac.currentTime; droneG.gain.setTargetAtTime(inXR ? lvl : 0, t, .25); filt.frequency.setTargetAtTime(160 + 1100 * D.value * (state === 'open' ? .4 : 1), t, .3); }
+}
+const ASK = ['Hold one open hand out, palm down', 'Keep it there while the circle draws'];
+
+/* ───────── Frame loop ───────── */
+const still = matchMedia('(prefers-reduced-motion: reduce)').matches; let last = 0;
+renderer.setAnimationLoop((ms) => {
+  const dt = Math.min(.05, (ms - last) / 1000 || 0); last = ms; now += dt; U.uTime.value = now;
+  if (inXR) {
+    const cam = renderer.xr.getCamera(); headP.setFromMatrixPosition(cam.matrixWorld); v1.set(0, 0, -1).transformDirection(cam.matrixWorld);
+    v1.y = 0; if (v1.lengthSq() > .02) headF.copy(v1.normalize());
+    for (const h of hands) readHand(h, dt);
+    const L = renderer.xr.getBaseLayer(); U.uPx.value = ((L?.textureHeight || L?.framebufferHeight) || 1800) / 2;
+    for (const s of renderer.xr.getSession()?.inputSources || []) { const y = s.gamepad?.axes?.[3]; if (y && Math.abs(y) > .3) gate.position.y = floorNudge = clamp(floorNudge - y * dt * .3, -1, 1); }
+    if (!said && headP.lengthSq() > .01 && (said += dt)) say(...ASK);
+  } else orbit.update();
+  if (inXR || !still) step(dt); else { U.uDraw.value = 1; }
+  for (const m of layers) m.rotation.y = now * m.userData.spin;
+  circle.visible = U.uFade.value > 0 && U.uDraw.value > 0; portal.visible = pool.visible = U.uOpen.value > .003 && U.uGone.value < 1;
+  if (now > signUntil) signOn = 0; sign.material.opacity += (signOn - sign.material.opacity) * Math.min(1, dt * 5); sign.visible = inXR && sign.material.opacity > .02;
+  renderer.render(scene, camera);
+});
+function fit() { if (renderer.xr.isPresenting) return; const w = innerWidth, h = innerHeight; renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); U.uPx.value = h * renderer.getPixelRatio() / 2; }
+function view() { const k = U.uR.value / 1.4 * Math.max(1, .95 / Math.min(camera.aspect, .95)); camera.position.set(1.2 * k, 2.1 * k, 4.3 * k); orbit.target.set(0, .55, -.6 * k); camera.setViewOffset(innerWidth, innerHeight, 0, innerHeight * .07, innerWidth, innerHeight); }
+addEventListener('resize', () => { fit(); if (!inXR) view(); }); setR(1.4); fit(); view();
+
+/* ───────── Page controls ───────── */
+$('size').onclick = e => { const r = +e.target.dataset.r; if (!r) return; for (const b of $('size').children) b.setAttribute('aria-pressed', b === e.target); setR(r); view(); reset(); };
+$('again').onclick = reset;
+const HELP = 'Hold one open hand out, palm down. The circle draws itself around your feet, then lifts into a portal. A raised fist seals it.';
+msg.textContent = HELP;
+(async () => {
+  const ok = await navigator.xr?.isSessionSupported('immersive-ar').catch(() => false);
+  if (!ok) { $('go').textContent = 'Needs a headset'; msg.textContent = 'This is a preview. Open the page in the browser on your Quest 3 to cast it in your own space.'; return; }
+  $('go').disabled = false;
+  $('go').onclick = async () => {
+    soundOn();
+    try {
+      const s = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking'] });
+      s.addEventListener('end', () => { inXR = false; for (const h of hands) { h.mask.count = 0; h.palm = h.fist = 0; } for (const g of grips) g.userData.down = false; gate.position.set(0, 0, 0); gate.rotation.y = 0; reset(); setTimeout(() => { fit(); view(); }, 50); if (ac) droneG.gain.value = 0; });
+      reset(); said = 0; headP.set(0, 0, 0); await renderer.xr.setSession(s); inXR = true; camera.clearViewOffset();
+    } catch (e) { msg.textContent = 'Passthrough did not start: ' + e.message; }
+  };
+})();
+window.spell = { get state() { return state; }, U, hands, gate, renderer, reset };   // handy in the console
+</script>
+</body>
+</html>
