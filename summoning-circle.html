@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Summoning circle</title>
+<title>The Kea’s circle</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 :root{color-scheme:dark;--ink:#eafff6;--dim:#a9cfc4;--teal:#3df0b8;--fire:#ff7a2e;--deep:#04110f}
@@ -26,7 +26,7 @@ button:focus-visible{outline:3px solid var(--fire);outline-offset:3px}
 </head>
 <body>
 <main>
-  <div><h1>Summoning circle</h1>
+  <div><h1>The Kea’s circle</h1>
   <p id="msg">Loading…</p></div>
   <div class="act">
     <div id="size" role="group" aria-label="Circle size">
@@ -48,6 +48,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 const CFG = {
   drawSeconds: 7,          // how long you hold your palm down
   particles: 7000,         // lower this if the headset stutters
+  keaSize: 1.15,           // 1 is life size, about 48 cm from beak to tail
   glow: [0.24, 0.94, 0.72],   // kea-green line colour
   second: [0.45, 0.42, 1.0],  // violet accents
   fire: [1.0, 0.42, 0.12],    // underwing orange, the drawing tip
@@ -239,7 +240,7 @@ const pts = (() => {
         vec3 c=s.w<.6?cA:(s.w<.82?cB:cF); vC=vec4(mix(c,cF,exp(-max(fresh,0.)*14.)*(1.-l)),a);
       }`,
     fragmentShader: `varying vec4 vC; void main(){float r=length(gl_PointCoord-.5)*2.,k=pow(max(0.,1.-r),1.8); if(k*vC.a<.004)discard; gl_FragColor=vec4((vC.rgb*k+vec3(1.)*pow(k,5.)*.6)*vC.a,k*.45*vC.a);}` }));
-  m.frustumCulled = false; m.renderOrder = 5; return m;
+  m.frustumCulled = false; m.renderOrder = 7; return m;
 })();
 
 /* ───────── The portal: a window on an alpine lake at night ───────── */
@@ -308,7 +309,7 @@ const hands = [0, 1].map(i => {
     fragmentShader: `varying vec2 p; uniform float uP,uC,uTime; uniform vec3 cA,cF; void main(){float r=length(p),a=atan(p.x,p.y)/6.2832+.5; float on=step(a,uP);
       float k=smoothstep(.035,.0,abs(r-.82))*(on+.18)+smoothstep(.02,.0,abs(r-.7))*.5*step(.5,fract(a*20.+uTime*.3))+exp(-abs(r-.82)*22.)*.35*on; vec3 c=mix(cA,cF,uC); gl_FragColor=vec4(c*k,k*.6);}` }));
   ring.visible = false; ring.renderOrder = 6; scene.add(ring);
-  return { space, mask, ring, prog, close, palm: 0, fist: 0, tracked: false };
+  return { space, mask, ring, prog, close, palm: 0, fist: 0, tracked: false, offer: 0, offering: false, spot: new THREE.Vector3() };
 });
 const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), q1 = new THREE.Quaternion(), m1 = new THREE.Matrix4();
 const headP = new THREE.Vector3(), headF = new THREE.Vector3(0, 0, -1);
@@ -330,14 +331,17 @@ function readHand(h, dt) {
     const front = (v3.x - headP.x) * headF.x + (v3.z - headP.z) * headF.z, raised = v3.y > headP.y - .75 && front > .15;
     palm = raised && ratio > (h.palm > .3 ? 1.4 : 1.55) && up.y > (h.palm > .3 ? .6 : .75);
     fist = raised && ratio < 1.3;
+    const offer = raised && ratio > (h.offering ? 1.25 : 1.4) && up.y < (h.offering ? -.3 : -.55); h.offer = offer ? (h.offer || 0) + dt : 0; h.offering = offer;
+    if (up.y < 0) h.spot.copy(v3).lerp(M.getWorldPosition(bz), .4).addScaledVector(up, -.022);
     h.ring.position.copy(v3).addScaledVector(up, -.045); h.ring.quaternion.copy(q1).multiply(q1.set(-Math.SQRT1_2, 0, 0, Math.SQRT1_2));
-  } else h.mask.count = 0;
+  } else { h.mask.count = 0; h.offer = 0; h.offering = false; }
   h.palm = palm ? h.palm + dt : Math.max(0, Math.min(h.palm, .5) - dt * 2);     // a short grace, so a tracking blink does not break the spell
   h.fist = fist ? h.fist + dt : 0;
 }
 
 /* Controllers, or a finger on a phone screen: hold the trigger */
-const grips = [0, 1].map(i => { const c = renderer.xr.getController(i); c.userData = { held: 0, down: false };
+const grips = [0, 1].map(i => { const c = renderer.xr.getController(i); c.userData = { held: 0, down: false, offer: 0, offering: false, spot: new THREE.Vector3() };
+  c.addEventListener('squeezestart', e => { if (!e.data?.hand) c.userData.offering = true; }); c.addEventListener('squeezeend', () => c.userData.offering = false);
   c.addEventListener('selectstart', e => { if (!e.data?.hand) c.userData.down = true; }); c.addEventListener('selectend', () => c.userData.down = false); scene.add(c); return c; });
 const buzz = (k, ms) => { for (const s of renderer.xr.getSession()?.inputSources || []) s.gamepad?.hapticActuators?.[0]?.pulse?.(k, ms); };
 
@@ -346,11 +350,11 @@ const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 200; c
 signTex.colorSpace = THREE.NoColorSpace;
 const sign = new THREE.Mesh(new THREE.PlaneGeometry(.92, .18), new THREE.MeshBasicMaterial({ map: signTex, transparent: true, depthWrite: false, opacity: 0 })); sign.renderOrder = 9; sign.visible = false; scene.add(sign);
 let signOn = 0, signUntil = 0;
-function say(a, b, secs = 1e9) {
+function say(a, b, secs = 1e9, drop = .22) {
   cx.clearRect(0, 0, 1024, 200); cx.fillStyle = 'rgba(4,17,15,.82)'; cx.beginPath(); cx.roundRect(4, 4, 1016, 192, 60); cx.fill();
   cx.textAlign = 'center'; cx.fillStyle = '#eafff6'; cx.font = '600 54px system-ui,sans-serif'; cx.fillText(a, 512, 88); cx.fillStyle = '#a9cfc4'; cx.font = '38px system-ui,sans-serif'; cx.fillText(b, 512, 148);
   signTex.needsUpdate = true; signOn = 1; signUntil = now + secs;
-  sign.position.set(headP.x + headF.x * 1.3, headP.y - .22, headP.z + headF.z * 1.3); sign.rotation.set(0, Math.atan2(-headF.x, -headF.z), 0);
+  sign.position.set(headP.x + headF.x * 1.3, headP.y - drop, headP.z + headF.z * 1.3); sign.rotation.set(0, Math.atan2(-headF.x, -headF.z), 0);
 }
 
 /* ───────── Sound, made on the spot ───────── */
@@ -367,19 +371,250 @@ function soundOn() {
 function chime(f, g = .18, len = 2.4) { if (!ac) return; const t = ac.currentTime; for (const [k, a] of [[1, 1], [2.76, .35], [5.4, .12]]) { const o = ac.createOscillator(), v = ac.createGain(); o.frequency.value = f * k; v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(g * a, t + .008); v.gain.exponentialRampToValueAtTime(.0001, t + len / k ** .5); o.connect(v).connect(bus); o.start(); o.stop(t + len); } }
 function whoosh(f0, f1, len, g) { if (!ac) return; const t = ac.currentTime, s = ac.createBufferSource(), b = ac.createBiquadFilter(), v = ac.createGain(); s.buffer = noise; b.type = 'bandpass'; b.Q.value = 1.2; b.frequency.setValueAtTime(f0, t); b.frequency.exponentialRampToValueAtTime(f1, t + len); v.gain.setValueAtTime(.0001, t); v.gain.linearRampToValueAtTime(g, t + len * .35); v.gain.linearRampToValueAtTime(0, t + len); s.connect(b).connect(v).connect(bus); s.start(); s.stop(t + len); }
 
-/* ───────── The spell itself: idle → drawing → bloom → open → closing ───────── */
-let state = 'idle', T = 0, now = 0, inXR = false, floorNudge = 0, lastNote = 0, said = 0;
+/* ───────── The Kea: facets and light ───────── */
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z), mix = (a, b, t) => a + (b - a) * t;
+const K = { gateInv: { value: new THREE.Matrix4() }, flash: { value: 0 }, folded: { value: 0 } };
+const keaMat = feather => new THREE.ShaderMaterial({
+  transparent: true, depthWrite: true, side: THREE.DoubleSide, defines: feather ? { FEATHER: 1 } : {},
+  blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+  uniforms: { ...U, ...K },
+  vertexShader: `attribute vec3 bary; varying vec3 vB,vW,vG,vEye; varying float vT; uniform mat4 gateInv;
+    #ifdef FEATHER
+      attribute vec3 iTop,iUnd; varying vec3 vTop,vUnd;
+    #else
+      attribute vec4 col; varying vec4 vC;
+    #endif
+    void main(){ vB=bary;
+    #ifdef FEATHER
+      vec4 w=modelMatrix*instanceMatrix*vec4(position,1.); vTop=iTop; vUnd=iUnd; vT=position.z;
+    #else
+      vec4 w=modelMatrix*vec4(position,1.); vC=col; vT=position.z*4.;
+    #endif
+      vW=w.xyz; vG=(gateInv*w).xyz; vEye=(gateInv*vec4(cameraPosition,1.)).xyz; gl_Position=projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: `varying vec3 vB,vW,vG,vEye; varying float vT; uniform float uTime,uD,flash,folded; uniform vec3 cA,cF;
+    #ifdef FEATHER
+      varying vec3 vTop,vUnd;
+    #else
+      varying vec4 vC;
+    #endif
+    void main(){
+      if(vG.z<-uD){ float t=(-uD-vEye.z)/(vG.z-vEye.z); vec2 h=mix(vEye,vG,t).xy-vec2(0.,1.18); if(length(h/vec2(.69,1.04))>1.) discard; }  // still on the far side: seen only through the portal
+      vec3 n=normalize(cross(dFdx(vW),dFdy(vW))), v=normalize(cameraPosition-vW); if(dot(n,v)<0.) n=-n;
+      float glow=0.,wt=1.;
+      #ifdef FEATHER
+        vec3 c=gl_FrontFacing?vTop:vUnd;
+        if(!gl_FrontFacing) c=mix(c,vec3(1.,.78,.2),step(.62,fract(vT*4.5+.1))*step(.15,vT)*.75);
+        c=mix(c,vTop,folded);       // the yellow bars under a kea's wing
+      #else
+        vec3 c=vC.rgb; glow=vC.a; wt=.55;
+      #endif
+      vec3 fw=fwidth(vB)+1e-5, q=smoothstep(vec3(0.),fw*1.5,vB); float line=1.-min(q.x,min(q.y,q.z));
+      vec3 s=exp(-vB*11.); float halo=max(s.x,max(s.y,s.z))*.3;
+      float far=clamp(1.3-length(fw)*1.6,.25,1.); line*=far*wt;
+      float li=max(0.,dot(n,normalize(vec3(.35,.9,.3)))), fr=pow(1.-max(0.,dot(n,v)),2.5);
+      float run=pow(.5+.5*sin(vT*7.-uTime*4.),14.);                                      // current running through the plumage
+      vec3 o=c*(.1+.42*li*li)+c*halo+c*fr*.5+(c*.95+.12)*line*(.8+run*.9)+c*run*.18+c*flash*(.25+line)+c*glow;
+      gl_FragColor=vec4(o,1.);
+    }` });
+
+class Facets {                                   // triangles that remember which of their edges should shine
+  constructor() { this.p = []; this.b = []; this.c = []; }
+  tri(a, b, c, col, e = [1, 1, 1]) {
+    [a, b, c].forEach((v, i) => { this.p.push(v.x, v.y, v.z); for (let k = 0; k < 3; k++) this.b.push(e[k] ? (i === k ? 1 : 0) : 1); if (col) this.c.push(...col); });
+  }
+  // rings: [z, y, half-width, half-height, colour]; each ring is square to the path and twisted half a step, which makes the scales
+  loft(rings, seg = 10, closeA = true, closeB = true) {
+    const P = rings.map((r, i) => { const a = rings[Math.max(0, i - 1)], b = rings[Math.min(rings.length - 1, i + 1)]; let dz = b[0] - a[0], dy = b[1] - a[1]; const l = Math.hypot(dz, dy) || 1; dz /= l; dy /= l;
+      return Array.from({ length: seg }, (_, k) => { const t = (k + (i % 2) * .5) / seg * TAU; return V(Math.sin(t) * r[2], r[1] + Math.cos(t) * r[3] * dz, r[0] - Math.cos(t) * r[3] * dy); }); });
+    const colAt = (i, y) => typeof rings[i][4] === 'function' ? rings[i][4](y) : rings[i][4];
+    for (let i = 0; i < P.length - 1; i++) for (let k = 0; k < seg; k++) {
+      const A = P[i], B = P[i + 1], n = (k + 1) % seg, o = i % 2, cy = Math.cos((k + .5) / seg * TAU), c = colAt(i, cy);
+      if (!o) { this.tri(A[k], A[n], B[k], c); this.tri(B[k], A[n], B[n], c); } else { this.tri(A[k], B[n], B[k], c); this.tri(A[k], A[n], B[n], c); }
+    }
+    const cap = (R, r, i) => { const m = V(0, r[1], r[0]); for (let k = 0; k < seg; k++) this.tri(R[k], R[(k + 1) % seg], m, colAt(i, 0)); };
+    if (closeA) cap(P[0], rings[0], 0); if (closeB) cap(P.at(-1), rings.at(-1), rings.length - 1); return this;
+  }
+  add(geo, m, col) { const g = geo.index ? geo.toNonIndexed() : geo, a = g.attributes.position; for (let i = 0; i < a.count; i += 3) this.tri(...[0, 1, 2].map(k => V().fromBufferAttribute(a, i + k).applyMatrix4(m)), col); return this; }
+  geo() { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3)); g.setAttribute('bary', new THREE.Float32BufferAttribute(this.b, 3)); if (this.c.length) g.setAttribute('col', new THREE.Float32BufferAttribute(this.c, 4)); return g; }
+}
+const OLIVE = [.42, .92, .26, 0], LIME = [.66, 1, .3, 0], JADE = [.12, .8, .56, 0], EMBER = [1, .36, .08, .05], STEEL = [.5, .74, .9, .06], AMBER = [1, .62, .12, .9], INK = [.03, .05, .06, 0];
+const kea = new THREE.Group(), body = new THREE.Group(), headG = new THREE.Group(), jaw = new THREE.Group(), legs = [];
+headG.scale.setScalar(1.22); kea.add(body, headG); kea.visible = false; scene.add(kea);
+const solid = (f, parent) => { const m = new THREE.Mesh(f.geo(), keaBody); m.frustumCulled = false; m.renderOrder = 5; parent.add(m); return m; };
+const keaBody = keaMat(false);
+const rump = y => y > .25 ? EMBER : OLIVE, back = y => y > 0 ? OLIVE : JADE;
+solid(new Facets().loft([[-.14, .012, .014, .011, rump], [-.112, .009, .031, .025, rump], [-.08, .004, .047, .041, rump], [-.045, 0, .058, .053, back], [-.008, -.003, .065, .061, back], [.03, -.002, .066, .061, back], [.066, .004, .06, .056, back], [.098, .014, .049, .048, LIME], [.126, .027, .039, .039, LIME], [.15, .041, .031, .031, LIME]].map(q => [q[0], q[1], q[2] * .9, q[3] * .9, q[4]]), 12), body);
+const face = new Facets().loft([[-.038, -.002, .014, .013, OLIVE], [-.028, .001, .026, .025, OLIVE], [-.012, .004, .033, .031, LIME], [.006, .005, .033, .03, LIME], [.022, .003, .026, .024, OLIVE], [.034, .001, .017, .017, STEEL]], 10);
+face.loft([[.032, .003, .013, .0145, STEEL], [.046, .002, .0115, .0125, STEEL], [.060, -.005, .009, .0098, STEEL], [.072, -.017, .0062, .0068, STEEL], [.079, -.032, .0036, .004, STEEL], [.081, -.047, .0006, .0008, STEEL]], 6);
+solid(face, headG);
+solid(new Facets().loft([[0, 0, .0095, .006, STEEL], [.012, -.003, .0075, .005, STEEL], [.026, -.006, .002, .002, STEEL]], 6), jaw); jaw.position.set(0, -.012, .03); headG.add(jaw);
+const eyes = [1, -1].map(s => { const g = new THREE.Group(); g.position.set(s * .0262, .0085, .0165); g.rotation.y = s * 1.02;
+  solid(new Facets().add(new THREE.TorusGeometry(.0084, .0021, 5, 14), new THREE.Matrix4(), AMBER).add(new THREE.IcosahedronGeometry(.0072, 1), new THREE.Matrix4().makeScale(1, 1, .5), INK).add(new THREE.OctahedronGeometry(.0017), new THREE.Matrix4().setPosition(.002, .003, .0042), [1, 1, 1, 1]), g); headG.add(g); return g; });
+for (const s of [1, -1]) { const g = new THREE.Group(), f = new Facets(); g.position.set(s * .028, -.032, 0);
+  f.loft([[.0, .012, .02, .02, JADE], [.002, -.03, .0125, .0125, OLIVE], [.0, -.055, .006, .006, STEEL], [.004, -.094, .005, .005, STEEL]].map(r => r), 6);
+  for (const [a, l] of [[-.3, .042], [.3, .042], [2.7, .03], [-2.7, .03]]) { const x = Math.sin(a), z = Math.cos(a), w = .0045, A = V(-z * w, -.095, .004 + x * w), B = V(z * w, -.095, .004 - x * w), T = V(x * l, -.103, .004 + z * l), M = V(x * l * .55, -.088, .004 + z * l * .55); f.tri(A, T, M, STEEL); f.tri(M, T, B, STEEL); f.tri(A, M, B, STEEL); }
+  solid(f, g); kea.add(g); legs.push(g); }
+
+/* Feathers: one blade shape, placed about 290 times: some follow the wing bones, the rest clothe the body */
+const plume = []; const F = (kind, side, k, len, wid, top, und, off = 0) => plume.push({ kind, side, k, len, wid, top, und, off });
+const hot = [1, .3, .06], hot2 = [1, .45, .1];
+for (const s of [1, -1]) {
+  for (let i = 0; i < 10; i++) { const k = i / 9; F('pri', s, k, .165 + .075 * Math.sin(Math.min(1, k * 1.25) * 1.75), .034, [mix(.16, .1, k), mix(.8, .5, k), mix(.6, 1, k)], hot2, i * .0007); }
+  for (let i = 0; i < 8; i++) F('sec', s, i / 7, .15, .04, [.2, .85, .5], hot2, .001 + i * .0005);
+  for (let i = 0; i < 4; i++) F('ter', s, i / 3, .125, .042, OLIVE.slice(0, 3), hot, .002 + i * .0005);
+  for (let i = 0; i < 14; i++) F('cov', s, i / 13, .088, .034, [.4, .92, .32], hot, .005);
+  for (let i = 0; i < 12; i++) F('les', s, i / 11, .052, .03, LIME.slice(0, 3), hot, .0085);
+}
+for (let i = 0; i < 12; i++) F('tail', 0, i / 11 * 2 - 1, .15 - .012 * Math.abs(i / 11 * 2 - 1), .032, [.14, .75, .62], [1, .6, .15], Math.abs(5.5 - i) * -.0008);
+const RING = [[-.14, .012, .014, .011], [-.112, .009, .031, .025], [-.08, .004, .047, .041], [-.045, 0, .058, .053], [-.008, -.003, .065, .061], [.03, -.002, .066, .061], [.066, .004, .06, .056], [.098, .014, .049, .048], [.126, .027, .039, .039], [.158, .043, .033, .033]];
+for (let row = 0; row < 14; row++) for (let j = 0, n = row > 11 ? 10 : 13; j < n; j++) { const z = .158 - row * .0195, a = (j + (row % 2) * .5) / n * TAU, up = Math.cos(a), q = rnd() * .16 - .08;
+  const c = row > 9 && up > .1 ? [1, .4, .08] : up > -.15 ? [mix(.62, .3, row / 13) + q, .9 + q, .24] : [mix(.5, .16, row / 13), .78 + q, mix(.3, .52, row / 13)]; F('body', z, a, .05, .037, c, c); }
+const blade = new Facets(); { const t = [0, .2, .5, .8, .94, 1], w = [.2, .44, .5, .42, .25, 0];
+  const c = i => V(0, .1 - .5 * t[i] * t[i], t[i]), e = (i, s) => V(s * w[i], -.5 * t[i] * t[i], t[i]);
+  for (let i = 0; i < 5; i++) for (const s of [1, -1]) { const A = c(i), B = c(i + 1), C = e(i, s), D = e(i + 1, s);
+    if (s > 0) { blade.tri(A, B, C, null, [0, 0, 1]); if (i < 4) blade.tri(B, D, C, null, [1, i % 2 ? 0 : 0, 0]); else blade.tri(B, D, C, null, [1, 0, 0]); }
+    else { blade.tri(A, C, B, null, [0, 1, 0]); blade.tri(B, C, D, null, [1, 0, 0]); } } }
+const bg = blade.geo(); bg.setAttribute('iTop', new THREE.InstancedBufferAttribute(new Float32Array(plume.flatMap(f => f.top)), 3)); bg.setAttribute('iUnd', new THREE.InstancedBufferAttribute(new Float32Array(plume.flatMap(f => f.und)), 3));
+const wings = new THREE.InstancedMesh(bg, keaMat(true), plume.length); wings.frustumCulled = false; wings.renderOrder = 5; body.add(wings);
+
+const lerpN = (a, b, t) => a.lerp(b, t).normalize(), bx = V(), by = V(), bz = V(), root = V(), fm = new THREE.Matrix4();
+function poseFeathers(fold, a1, a2, a3, fan, puff) {
+  const f = ease(clamp(fold)); let i = 0; const bones = {};
+  for (const s of [1, -1]) {
+    const S = V(s * mix(.05, .036, f), mix(.03, .034, f), .072), d = (a, sw, fx, fy, fz) => lerpN(V(s * Math.cos(a), Math.sin(a), sw), V(s * fx, fy, fz).normalize(), f);
+    const d1 = d(a1, -.25, .3, -.28, -.9), d2 = d(a2, .28, -.02, .2, .97), d3 = d(a3, -.2, -.16, -.06, -1);
+    const E = S.clone().addScaledVector(d1, .08), W = E.clone().addScaledVector(d2, .11), Tp = W.clone().addScaledVector(d3, .11);
+    const nrm = a => lerpN(V(-s * Math.sin(a), Math.cos(a), 0), V(s * .86, .52, 0), f);
+    bones[s] = { S, E, W, Tp, d1, d2, d3, n1: nrm(a1), n2: nrm(a2), n3: nrm(a3), B: V(0, 0, -1), FB: V(-s * .2, .04, -1).normalize() };
+  }
+  for (const p of plume) {
+    if (p.kind === 'body') { if (!p.set) { p.set = 1; const at = (z, o) => { let k = 0; while (k < RING.length - 2 && RING[k + 1][0] < z) k++; const A = RING[k], C = RING[k + 1], t = clamp((z - A[0]) / (C[0] - A[0])); return o.set(Math.sin(p.k) * (mix(A[2], C[2], t) + .001), mix(A[1], C[1], t) + Math.cos(p.k) * (mix(A[3], C[3], t) + .001), z); };
+        at(p.side, root); at(p.side - .025, bz).sub(root).normalize(); by.set(Math.sin(p.k), Math.cos(p.k), 0); bz.addScaledVector(by, .1).normalize(); by.addScaledVector(bz, -by.dot(bz)).normalize(); bx.crossVectors(by, bz);
+        fm.makeBasis(bx.multiplyScalar(p.wid), by.multiplyScalar(p.wid), bz.multiplyScalar(p.len)).setPosition(root.addScaledVector(V(Math.sin(p.k), Math.cos(p.k), 0), .0045)); wings.setMatrixAt(i, fm); } i++; continue; }
+    if (p.kind === 'tail') { const a = p.k * mix(.1, .62, fan); root.set(p.k * .009, .012 + p.off, -.125); bz.set(Math.sin(a), 0, -Math.cos(a)); by.set(p.k * -.18, 1, 0); }
+    else { const b = bones[p.side], k = p.k; let n, along, ang;
+      if (p.kind === 'pri') { root.lerpVectors(b.W, b.Tp, .08 + .92 * k); n = b.n3; along = b.d3; ang = mix(.22, 1.32, k); }
+      else if (p.kind === 'sec') { root.lerpVectors(b.E, b.W, k); n = b.n2; along = b.d2; ang = mix(.02, .2, k); }
+      else if (p.kind === 'ter') { root.lerpVectors(b.S, b.E, k); n = b.n1; along = b.d1; ang = 0; }
+      else { const u = k * 3; if (u < .8) { root.lerpVectors(b.S, b.E, u / .8); n = b.n1; along = b.d1; } else if (u < 1.9) { root.lerpVectors(b.E, b.W, (u - .8) / 1.1); n = b.n2; along = b.d2; } else { root.lerpVectors(b.W, b.Tp, (u - 1.9) / 1.1); n = b.n3; along = b.d3; } ang = Math.max(0, u - 1.7) * .75; root.z += (p.kind === 'les' ? .016 : .006) * (1 - f); }
+      bz.copy(b.B).multiplyScalar(Math.cos(ang)).addScaledVector(along, Math.sin(ang)).normalize(); lerpN(bz, b.FB, f); by.copy(n); root.addScaledVector(n, p.off * (1 + puff * 1.5)); }
+    by.addScaledVector(bz, -by.dot(bz) + (puff ? -puff * .25 : 0)).normalize(); bx.crossVectors(by, bz).normalize(); by.crossVectors(bz, bx);
+    fm.makeBasis(bx.multiplyScalar(p.wid), by.multiplyScalar(p.wid), bz.multiplyScalar(p.len)).setPosition(root); wings.setMatrixAt(i++, fm);
+  }
+  wings.instanceMatrix.needsUpdate = true;
+}
+
+/* Its perch: a small sigil that writes itself in the air */
+const pU = { uDraw: { value: 0 }, uFade: { value: 1 } };
+const perch = (() => { const rb = new Ribbons(); rb.arc(0, 0, 1, 0, TAU, 0, .5, .03, 0); rb.arc(0, 0, .86, TAU, 0, .1, .6, .014, 1);
+  for (let i = 0; i < 5; i++) { rb.line([pol(.84, i * TAU / 5), pol(.84, (i + 2) * TAU / 5)], .3 + i * .1, .5 + i * .1, .016, 2); }
+  for (let i = 0; i < 30; i++) rb.line([pol(1.05, i * TAU / 30), pol(i % 6 ? 1.1 : 1.2, i * TAU / 30)], .6 + i * .01, .7 + i * .01, .014, i % 6 ? 0 : 2);
+  const m = rb.mesh(0); m.material = glowMat({ vertexShader: lineMat.vertexShader, fragmentShader: lineMat.fragmentShader, uniforms: pU }); m.scale.set(.13, 1, .13); m.renderOrder = 4.5; m.visible = false; scene.add(m); return m; })();
+
+/* Motes shed by its wings */
+const NT = 420, trail = (() => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NT * 3), 3)); g.setAttribute('b', new THREE.BufferAttribute(new Float32Array(NT * 2).fill(-99), 2));
+  const m = new THREE.Points(g, glowMat({ vertexShader: `attribute vec2 b; uniform float uTime,uPx; uniform vec3 cA,cF; varying vec4 c; void main(){ float a=(uTime-b.x)/1.5; vec3 p=position; p.y-=a*a*.22; p.x+=.05*sin(b.y*50.+a*5.)*a; vec4 mv=modelViewMatrix*vec4(p,1.); gl_Position=projectionMatrix*mv; float k=a<0.||a>1.?0.:1.-a; c=vec4(mix(vec3(.6,1.,.35),cF,step(.6,b.y)),k*smoothstep(.2,.6,-mv.z)); gl_PointSize=k<=0.?0.:clamp((.006+.01*b.y)*k*uPx*projectionMatrix[1][1]/max(.1,-mv.z)*2.,1.,40.);}`,
+    fragmentShader: `varying vec4 c; void main(){float r=length(gl_PointCoord-.5)*2.,k=pow(max(0.,1.-r),1.8)*c.a; if(k<.004)discard; gl_FragColor=vec4(c.rgb*k+k*k*.5,k*.4);}` }));
+  m.frustumCulled = false; m.renderOrder = 7; scene.add(m); return m; })();
+let nt = 0; function mote(p, s) { const a = trail.geometry.attributes; a.position.setXYZ(nt, p.x + (Math.random() - .5) * s, p.y + (Math.random() - .5) * s * .5, p.z + (Math.random() - .5) * s); a.b.setXY(nt, now, Math.random()); nt = (nt + 1) % NT; a.position.needsUpdate = a.b.needsUpdate = true; }
+
+/* Voice and wingbeats, placed where the bird is */
+let pan; function keaBus() { if (!ac) return null; if (!pan) { pan = new PannerNode(ac, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 1, rolloffFactor: .8 }); pan.connect(bus); } return pan; }
+function call(soft = 1) {
+  B.jawT = .75; if (!keaBus() || !inXR) return; const t = ac.currentTime + .05, v = ac.createGain(), f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 2600; f.Q.value = .7;
+  v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(.32 * soft, t + .06); v.gain.setValueAtTime(.3 * soft, t + .34); v.gain.linearRampToValueAtTime(.22 * soft, t + .5); v.gain.exponentialRampToValueAtTime(.0005, t + .85); f.connect(v).connect(pan);
+  const vib = ac.createOscillator(), vg = ac.createGain(); vib.frequency.value = 28; vg.gain.value = 55; vib.connect(vg); vib.start(t); vib.stop(t + .9);
+  for (const [m, g, ty] of [[1, .5, 'sawtooth'], [1.505, .16, 'triangle'], [.5, .2, 'triangle']]) { const o = ac.createOscillator(), a = ac.createGain(); o.type = ty; a.gain.value = g; vg.connect(o.frequency);   // "keee-aah"
+    o.frequency.setValueAtTime(1500 * m, t); o.frequency.exponentialRampToValueAtTime(2350 * m, t + .1); o.frequency.setValueAtTime(2300 * m, t + .32); o.frequency.exponentialRampToValueAtTime(1250 * m, t + .8); o.connect(a).connect(f); o.start(t); o.stop(t + .9); }
+}
+function beat(g) { if (!keaBus() || !inXR) return; const t = ac.currentTime, s = ac.createBufferSource(), f = ac.createBiquadFilter(), v = ac.createGain(); s.buffer = noise; f.type = 'lowpass'; f.frequency.setValueAtTime(900, t); f.frequency.exponentialRampToValueAtTime(180, t + .16); v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(g, t + .04); v.gain.linearRampToValueAtTime(0, t + .18); s.connect(f).connect(v).connect(pan); s.start(t, Math.random() * 2); s.stop(t + .2); }
+
+/* Mind and body. mode: gone, flying, perched */
+const B = { mode: 'gone', path: null, len: 0, s: 0, speed: 0, vmax: 2.2, to: null, end: V(), then: null, fold: 1, phase: 0, amp: 0, yaw: 0, roll: 0, pitch: -.1, fan: 0, puff: 0, jawT: 0, legs: 0, look: V(), lookNext: 0, tilt: 0, tiltT: 0, away: V(), blink: 2, show: 0, showNext: 0, hand: null, lost: 0, greeted: 0, landedAt: 0, moteT: 0 };
+const H = .127 * 1.0, tan = V(), pos = V(), tgt = V(), qa = new THREE.Quaternion(), ea = new THREE.Euler(0, 0, 0, 'YXZ');
+const gl = (x, y, z) => gate.localToWorld(V(x, y, z));
+const eyeY = () => inXR ? headP.y - gate.position.y : 1.6;
+const perchSpot = () => gl(.4, clamp(eyeY() * .7, .55, 1.25), -1.12);
+const holder = () => B.hand ? tgt.copy(B.hand.spot) : tgt.copy(perch.position);
+function fly(pts, target, vmax, then) { B.path = new THREE.CatmullRomCurve3(pts, false, 'centripetal'); B.path.arcLengthDivisions = 300; B.len = B.path.getLength(); B.s = 0; B.speed = Math.max(B.speed, .5); B.end.copy(pts.at(-1)); B.to = target; B.vmax = vmax; B.then = then; B.mode = 'flying'; B.show = 0; }
+function arrive() {
+  const D = U.uD.value, y = eyeY(), r = U.uR.value > 2 ? 2.1 : 1.5; kea.scale.setScalar(CFG.keaSize); kea.visible = true; B.fold = 0; B.yaw = gate.rotation.y; B.roll = 0; B.speed = 4; B.greeted = 0; B.hand = null;
+  perch.position.copy(perchSpot()); perch.visible = true; pU.uDraw.value = 0; pU.uFade.value = 1;
+  const ring = [40, 85, 130, 180, 230, 275, 318].map((d, i) => gl(Math.sin(d / 57.3) * r, y + .12 + .12 * Math.sin(i * 1.3), -Math.cos(d / 57.3) * r)), p = perch.position.clone(); p.y += H * CFG.keaSize;
+  fly([gl(-2.6, 3.0, -D - 17), gl(.9, 2.2, -D - 10), gl(.35, 1.5, -D - 4), gl(0, 1.3, -D), ...ring, gl(-.15, y - .1, -1.55), p], () => holder(), 4.6, landed); call(.6);
+}
+function landed() { B.mode = 'perched'; B.landedAt = now; B.lookNext = 0; B.showNext = now + 3; K.flash.value = .8; whoosh(500, 200, .4, .12); if (!B.greeted) { B.greeted = 1; B.showNext = now + 1; if (inXR) say('Hold out an open palm, facing up', 'The Kea will come to you', 9, .6); } else if (B.hand && B.greeted === 1) { B.greeted = 2; if (inXR) say('A raised fist sends it home', 'Then the portal seals', 6, .6); } }
+function hopTo(then) { const a = kea.position.clone(), b = holder().clone(); b.y += H * CFG.keaSize; const m = a.clone().lerp(b, .5); m.y = Math.max(a.y, b.y) + .14; const l = a.clone().lerp(m, .35); l.y += .07; B.speed = .8; fly([a, l, m, b], holder, 1.7, then); }
+function leave(done) { const a = kea.position.clone(), D = U.uD.value; B.hand = null; call(1); B.speed = .8; perch.userData.go = 1;
+  fly([a, a.clone().add(V(0, .22, 0)).lerp(gl(0, 1.6, -D * .8), .25), gl(-.2, 1.45, -D + .35), gl(0, 1.3, -D - .4), gl(.5, 1.8, -D - 5), gl(2.5, 3.4, -D - 18)], null, 4.8, () => { goneNow(); done(); }); }
+function goneNow() { B.mode = 'gone'; kea.visible = false; perch.visible = false; perch.userData.go = 0; B.hand = null; B.speed = 0; }
+const damp = (a, b, k, dt) => a + (b - a) * (1 - Math.exp(-k * dt)), wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+
+function keaStep(dt) {
+  if (B.mode === 'gone') return;
+  const eye = inXR ? headP : camera.position, sc = CFG.keaSize; let foldT = 1, fanT = 0, pitchT = -.72, legT = 1, rollT = 0, ampT = 0, a = 0, headYaw = 0, headPitch = 0;
+  if (B.mode === 'flying') {
+    const rem = B.len - B.s, brake = B.to ? Math.sqrt(2 * 1.5 * rem) + .22 : 99, inside = gate.worldToLocal(pos.copy(kea.position)).z < -U.uD.value + .3;
+    B.speed = damp(B.speed, Math.min(inside ? B.vmax : Math.min(B.vmax, 2.3), brake), 3, dt); if (B.speed > brake) B.speed = brake;
+    B.s = Math.min(B.len, B.s + B.speed * dt); const u = B.s / B.len; B.path.getPointAt(u, pos); B.path.getTangentAt(Math.min(u, .999), tan);
+    const close = B.to ? 1 - span(rem, 0, .75) : 0;
+    if (B.to) { const e = B.to(); pos.x += (e.x - B.end.x) * ease(u); pos.y += (e.y + H * sc - B.end.y) * ease(u); pos.z += (e.z - B.end.z) * ease(u); }
+    let yawT = Math.atan2(tan.x, tan.z); if (close > .25) yawT = Math.atan2(eye.x - pos.x, eye.z - pos.z);
+    const dy = wrap(yawT - B.yaw); B.yaw += dy * (1 - Math.exp(-(close > .25 ? 5 : 9) * dt)); rollT = clamp(-dy * 2.2, -.75, .75) * (1 - close);
+    const climb = tan.y; foldT = 0; fanT = close * .9 + .15; pitchT = mix(-.06 - climb * .7, -1.0, ease(close)); legT = close;
+    const glide = ease(clamp(Math.sin(now * .9 + 1) * 1.6)) * (1 - close) * (climb > .12 ? 0 : 1); ampT = mix(.78, .1, glide); if (close > .2) ampT = .62;
+    if (B.s >= B.len) { const t = B.then; if (B.to) kea.position.copy(pos); t && t(); if (B.mode === 'gone') return; }
+    if (!inside && (B.moteT += dt) > .014) { B.moteT = 0; mote(kea.position, .38); }
+  } else {
+    holder(); pos.copy(tgt); pos.y += H * sc; const dy = wrap(Math.atan2(eye.x - pos.x, eye.z - pos.z) + (B.hand ? 0 : .32) - B.yaw); if (Math.abs(dy) > .5) B.turn = 1; if (Math.abs(dy) < .06) B.turn = 0; if (B.turn) { B.yaw += dy * (1 - Math.exp(-6 * dt)); pos.y += .012 * Math.abs(Math.sin(now * 14)); }
+    if (now > B.showNext && !B.show) { B.show = now; call(.9); }                                 // the display: wings up, orange blazing
+    if (B.show) { const t = now - B.show; if (t < 1.9) { foldT = .0; fanT = 1; ampT = .22; pitchT = -.95; a = .75; } else { B.show = 0; B.showNext = now + 13 + Math.random() * 9; } }
+    if (B.hand && !B.hand.offering) { if ((B.lost += dt) > .7) { B.hand = null; hopTo(landed); } } else B.lost = 0;
+    if (Math.random() < dt * .05) B.puffT = now;
+  }
+  // wings
+  B.fold = damp(B.fold, foldT, foldT > .5 ? 7 : 11, dt); B.amp = damp(B.amp, ampT, 6, dt); B.dih = damp(B.dih || 0, a || .12, 7, dt);
+  const f0 = B.phase; B.phase += dt * TAU * (B.show ? 5 : mix(2.6, 4.2, clamp(B.amp))); if (B.mode === 'flying' && B.amp > .3 && Math.floor(f0 / TAU) !== Math.floor(B.phase / TAU)) beat(.3 * B.amp);
+  const w = p => B.dih + B.amp * Math.sin(B.phase - p); B.puff = damp(B.puff, now - (B.puffT || -9) < .9 ? 1 : 0, 8, dt); B.fan = damp(B.fan, fanT, 7, dt);
+  K.folded.value = span(B.fold, .5, .95);
+  poseFeathers(B.fold + (B.puff > .1 && B.fold > .8 ? -.12 * B.puff * Math.abs(Math.sin(now * 40)) : 0), w(0), w(.45) - .08, w(1.0) - .05 + B.amp * .12, B.fan, B.puff);
+  // placement
+  B.pitch = damp(B.pitch, pitchT, 7, dt); B.roll = damp(B.roll, rollT, 5, dt); B.legs = damp(B.legs, legT, 9, dt);
+  kea.position.copy(pos); if (B.mode === 'flying') kea.position.y -= .03 * B.amp * Math.sin(B.phase - .4); kea.rotation.set(0, B.yaw, B.roll, 'YXZ'); body.rotation.x = B.pitch;
+  const br = 1 + .012 * Math.sin(now * 2.6) + B.puff * .07; body.scale.set(br, br, 1);
+  for (const l of legs) { l.rotation.x = mix(1.45, 0, B.legs); l.scale.setScalar(mix(.7, 1, B.legs)); l.position.z = mix(-.04, 0, B.legs); }
+  // head: held level, quick and curious
+  headG.position.set(0, .047, .158).applyEuler(body.rotation); kea.updateMatrixWorld(true); headG.getWorldPosition(v1);
+  if (B.mode === 'perched') {
+    if (now > B.lookNext) { B.lookNext = now + .7 + Math.random() * 2.4; const r = Math.random(); B.tiltT = r < .45 ? (Math.random() < .5 ? -1 : 1) * (.3 + .45 * Math.random()) : 0; B.away.set(0, 0, 0); if (r > .78) B.away.set((Math.random() - .5) * 1.6, (Math.random() - .5) * .6, 0); if (Math.random() < .12) call(.35); }
+    v2.copy(eye).sub(v1).applyQuaternion(qa.copy(kea.quaternion).invert()); headYaw = clamp(Math.atan2(v2.x, v2.z) + B.away.x, -1.7, 1.7); headPitch = clamp(-Math.atan2(v2.y, Math.hypot(v2.x, v2.z)) + B.away.y, -.7, .8);
+  } else { B.tiltT = -B.roll * .8; headPitch = clamp(B.pitch * .3, -.3, .1); }
+  B.look.x = damp(B.look.x, headYaw, 14, dt); B.look.y = damp(B.look.y, headPitch, 14, dt); B.tilt = damp(B.tilt, B.tiltT, 11, dt); headG.rotation.set(B.look.y, B.look.x, B.tilt, 'YXZ');
+  B.jawT = Math.max(0, B.jawT - dt); jaw.rotation.x = .55 * Math.sin(Math.PI * clamp(B.jawT / .75));
+  if ((B.blink -= dt) < 0) B.blink = 1.5 + Math.random() * 4; for (const e of eyes) e.scale.y = B.blink < .12 ? .12 : 1;
+  K.flash.value = damp(K.flash.value, B.show ? .28 : 0, 3, dt);
+  // perch
+  const pg = perch.userData.go; pU.uDraw.value = clamp(pU.uDraw.value + dt * (B.s > B.len * .45 || B.mode === 'perched' ? .8 : 0)); pU.uFade.value = clamp(pU.uFade.value + dt * (pg || B.hand ? -1.5 : 1.5)); perch.rotation.y = now * .25;
+  K.gateInv.value.copy(gate.matrixWorld).invert();
+  if (pan && inXR) { const L = ac.listener, cam = renderer.xr.getCamera(), t = ac.currentTime; v2.set(0, 0, -1).transformDirection(cam.matrixWorld); const S = (p, x) => p && p.setTargetAtTime(x, t, .03);
+    S(pan.positionX, v1.x); S(pan.positionY, v1.y); S(pan.positionZ, v1.z); S(L.positionX, headP.x); S(L.positionY, headP.y); S(L.positionZ, headP.z); S(L.forwardX, v2.x); S(L.forwardY, v2.y); S(L.forwardZ, v2.z); }
+  // an offered hand
+  if (B.mode === 'perched' && !B.hand && now - B.landedAt > 1 && !B.show) for (const h of [...hands, ...grips.map(g => g.userData)]) if (h.offer > .45) { B.hand = h; B.lost = 0; call(.4); hopTo(landed); break; }
+}
+
+/* ───────── The spell itself: idle → drawing → bloom → open → farewell → closing ───────── */
+let state = 'idle', T = 0, now = 0, inXR = false, floorNudge = 0, lastNote = 0, said = 0, came = false;
 const setR = r => { U.uR.value = r; U.uD.value = r * .95 + .55; circle.scale.set(r, 1, r); portal.position.z = pool.position.z = -U.uD.value; };
 const go = s => { state = s; T = 0; };
-function reset() { go('idle'); U.uDraw.value = U.uLift.value = U.uGather.value = U.uOpen.value = U.uGone.value = U.uFlare.value = 0; U.uFade.value = 1; lastNote = 0; }
+function reset() { goneNow(); came = false; go('idle'); U.uDraw.value = U.uLift.value = U.uGather.value = U.uOpen.value = U.uGone.value = U.uFlare.value = 0; U.uFade.value = 1; lastNote = 0; }
 function place() { gate.position.set(headP.x, floorNudge, headP.z); gate.rotation.y = Math.atan2(-headF.x, -headF.z); }
 const NOTES = [220, 261.6, 329.6, 392, 493.9];
 function step(dt) {
   T += dt; let cast = false, shut = 0;
   if (inXR) {
     for (const h of hands) { cast ||= h.palm > .3; shut = Math.max(shut, h.fist / .8); }
-    for (const c of grips) { c.userData.held = c.userData.down ? c.userData.held + dt : 0; if (state !== 'open') cast ||= c.userData.held > .15; else shut = Math.max(shut, c.userData.held / .8); }
-  } else { cast = state === 'idle' ? T > .6 : true; shut = state === 'open' && T > 9 ? 1 : 0; }
+    for (const c of grips) { const o = c.userData; o.offer = o.offering ? o.offer + dt : 0; c.getWorldPosition(o.spot); o.spot.y += .04; c.userData.held = c.userData.down ? c.userData.held + dt : 0; if (state !== 'open') cast ||= c.userData.held > .15; else shut = Math.max(shut, c.userData.held / .8); }
+  } else { cast = state === 'idle' ? T > .6 : true; shut = state === 'open' && T > 27 ? 1 : 0; }
   const D = U.uDraw;
   if (state === 'idle' && cast) { if (inXR) place(); go('drawing'); signOn = 0; whoosh(200, 900, 1.4, .25); }
   if (state === 'drawing') {
@@ -391,15 +626,17 @@ function step(dt) {
   if (state === 'bloom') {
     U.uFlare.value = T < 1.5 ? T / 1.5 : 0; U.uFade.value = 1 - ease(span(T, 1.3, 3.6)); U.uLift.value = span(T, .8, 3.8); U.uGather.value = span(T, 5, 9); U.uOpen.value = 1 - Math.pow(1 - span(T, 7.2, 10), 3);
     if (T - dt < 5 && T >= 5) whoosh(300, 1800, 4, .35); if (T - dt < 7.2 && T >= 7.2) { chime(110, .3, 5); chime(164.8, .2, 5); buzz(.8, 400); }
-    if (T >= 10) { go('open'); if (inXR) say('The way is open', 'Hold a raised fist to seal it', 6); }
+    if (T >= 10) { go('open'); }
   }
-  if (state === 'open' && shut >= 1) { go('closing'); signOn = 0; whoosh(1600, 80, 2, .5); chime(82.4, .3, 4); buzz(1, 200); }
+  if (state === 'open' && !came && T > .4) { came = true; arrive(); }
+  const seal = () => { go('closing'); whoosh(1600, 80, 2, .5); chime(82.4, .3, 4); buzz(1, 200); };
+  if (state === 'open' && shut >= 1 && (B.mode === 'perched' || !inXR)) { signOn = 0; go('farewell'); leave(seal); }
   if (state === 'closing') { U.uGone.value = ease(span(T, 0, 2.2)); if (T > 2.6) { reset(); if (inXR) say(...ASK); } }
   for (const h of hands) {
-    const casting = state === 'idle' || state === 'drawing', closing = state === 'open' && h.fist > .1;
+    const casting = state === 'idle' || state === 'drawing', closing = state === 'open' && B.mode === 'perched' && h.fist > .1;
     h.ring.visible = inXR && h.tracked && ((casting && h.palm > .05) || closing); h.close.value = closing ? 1 : 0; h.prog.value = closing ? clamp(h.fist / .8) : D.value;
   }
-  if (ac) { const lvl = state === 'drawing' ? .1 + .3 * D.value : state === 'bloom' ? .35 : state === 'open' ? .2 : 0, t = ac.currentTime; droneG.gain.setTargetAtTime(inXR ? lvl : 0, t, .25); filt.frequency.setTargetAtTime(160 + 1100 * D.value * (state === 'open' ? .4 : 1), t, .3); }
+  if (ac) { const lvl = state === 'drawing' ? .1 + .3 * D.value : state === 'bloom' ? .35 : state === 'open' || state === 'farewell' ? .16 : 0, t = ac.currentTime; droneG.gain.setTargetAtTime(inXR ? lvl : 0, t, .25); filt.frequency.setTargetAtTime(160 + 1100 * D.value * (state === 'open' || state === 'farewell' ? .4 : 1), t, .3); }
 }
 const ASK = ['Hold one open hand out, palm down', 'Keep it there while the circle draws'];
 
@@ -416,19 +653,24 @@ renderer.setAnimationLoop((ms) => {
     if (!said && headP.lengthSq() > .01 && (said += dt)) say(...ASK);
   } else orbit.update();
   if (inXR || !still) step(dt); else { U.uDraw.value = 1; }
+  keaStep(inXR || !still ? dt : 0); if (!inXR) follow(dt);
   for (const m of layers) m.rotation.y = now * m.userData.spin;
   circle.visible = U.uFade.value > 0 && U.uDraw.value > 0; portal.visible = pool.visible = U.uOpen.value > .003 && U.uGone.value < 1;
   if (now > signUntil) signOn = 0; sign.material.opacity += (signOn - sign.material.opacity) * Math.min(1, dt * 5); sign.visible = inXR && sign.material.opacity > .02;
   renderer.render(scene, camera);
 });
+let touched = false; orbit.addEventListener('start', () => touched = true);       // the preview camera leans in once it lands
+function follow(dt) { const near = B.mode === 'perched'; if (touched || (!near && state !== 'idle')) return; const k = 1 - Math.exp(-dt * 1.3);
+  if (near) { camera.position.lerp(v1.copy(perch.position).add(v2.set(-.35, .3, 1.35 * Math.max(1, .9 / camera.aspect))), k); orbit.target.lerp(v1.copy(perch.position).add(v2.set(-.06, .06, -.1)), k); }
+  else { v1.copy(camera.position); v3.copy(orbit.target); view(); camera.position.lerpVectors(v1, camera.position.clone(), k); orbit.target.lerpVectors(v3, orbit.target.clone(), k); } }
 function fit() { if (renderer.xr.isPresenting) return; const w = innerWidth, h = innerHeight; renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); U.uPx.value = h * renderer.getPixelRatio() / 2; }
 function view() { const k = U.uR.value / 1.4 * Math.max(1, .95 / Math.min(camera.aspect, .95)); camera.position.set(1.2 * k, 2.1 * k, 4.3 * k); orbit.target.set(0, .55, -.6 * k); camera.setViewOffset(innerWidth, innerHeight, 0, innerHeight * .07, innerWidth, innerHeight); }
 addEventListener('resize', () => { fit(); if (!inXR) view(); }); setR(1.4); fit(); view();
 
 /* ───────── Page controls ───────── */
 $('size').onclick = e => { const r = +e.target.dataset.r; if (!r) return; for (const b of $('size').children) b.setAttribute('aria-pressed', b === e.target); setR(r); view(); reset(); };
-$('again').onclick = reset;
-const HELP = 'Hold one open hand out, palm down. The circle draws itself around your feet, then lifts into a portal. A raised fist seals it.';
+$('again').onclick = () => { touched = false; reset(); view(); };
+const HELP = 'Hold one open hand out, palm down. The circle draws itself around your feet, then lifts into a portal, and the Kea flies out. Offer it an open palm, facing up. A raised fist sends it home.';
 msg.textContent = HELP;
 (async () => {
   const ok = await navigator.xr?.isSessionSupported('immersive-ar').catch(() => false);
@@ -443,7 +685,7 @@ msg.textContent = HELP;
     } catch (e) { msg.textContent = 'Passthrough did not start: ' + e.message; }
   };
 })();
-window.spell = { get state() { return state; }, U, hands, gate, renderer, reset };   // handy in the console
+window.spell = { B, kea, camera, orbit, reset2: () => { touched = true; }, get state() { return state; }, U, hands, gate, renderer, reset };   // handy in the console
 </script>
 </body>
 </html>
